@@ -198,6 +198,7 @@ class FrameCoTScorer:
         self.llava_attn_implementation = llava_attn_implementation
         self.debug_print = debug_print
         self._backend_cache: Dict[str, Any] = {}
+        self._memory_cache: Dict[str, Dict[str, Any]] = {}
 
         os.makedirs(self._cache_dir(), exist_ok=True)
 
@@ -213,18 +214,22 @@ class FrameCoTScorer:
 
     def _load_cache(self, video_path: str) -> Dict[str, Any]:
         cache_path = self._cache_path(video_path)
+        if cache_path in self._memory_cache:
+            return self._memory_cache[cache_path]
         if not os.path.exists(cache_path):
             return {}
         try:
             with open(cache_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            self._memory_cache[cache_path] = data
+            return data
         except Exception:
             return {}
 
     def _save_cache(self, video_path: str, key: str, value: Dict[str, Any]) -> None:
         cache_path = self._cache_path(video_path)
-        existing = {}
-        if os.path.exists(cache_path):
+        existing = self._memory_cache.get(cache_path, {})
+        if not existing and os.path.exists(cache_path):
             try:
                 with open(cache_path, "r", encoding="utf-8") as f:
                     existing = json.load(f)
@@ -233,6 +238,7 @@ class FrameCoTScorer:
         existing[key] = value
         with open(cache_path, "w", encoding="utf-8") as f:
             json.dump(existing, f, ensure_ascii=False, indent=2)
+        self._memory_cache[cache_path] = existing
 
     def _load_video_frames(self, video_path: str, num_frames: int) -> Tuple[np.ndarray, list, str]:
         vr = VideoReader(video_path, ctx=cpu(0), num_threads=1)
@@ -292,10 +298,11 @@ class FrameCoTScorer:
         query: str,
         query_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        key = query_id or query
+        key = str(query_id) if query_id is not None else str(query)
         if self.use_cache:
             cached = self._load_cache(video_path)
             if key in cached:
+                print("[cot_scorer] cache hit, loading from cache")
                 return {
                     "meta": self.meta(),
                     "frames": cached[key],
