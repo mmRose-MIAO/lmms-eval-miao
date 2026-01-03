@@ -5,7 +5,7 @@ import math
 import re
 import warnings
 from datetime import timedelta
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import PIL
@@ -22,6 +22,7 @@ from lmms_eval import utils
 from lmms_eval.api.instance import Instance
 from lmms_eval.api.model import lmms
 from lmms_eval.api.registry import register_model
+from lmms_eval.models.model_utils import FrameCoTScorer
 from lmms_eval.models.model_utils.load_video import read_video_pyav
 
 # Suppress warnings
@@ -85,6 +86,19 @@ class Llava_OneVision(lmms):
         mm_spatial_pool_mode: Optional[str] = "bilinear",
         token_strategy: Optional[str] = "single",  # could be "single" or "multiple", "multiple" denotes adding multiple <image> tokens for each frame
         video_decode_backend: str = "decord",
+        use_cot: bool = False,
+        cot_scorer_type: int = 2,
+        cot_reasoner_name: Optional[str] = None,
+        cot_scorer_name: Optional[str] = None,
+        cot_candidates: Optional[int] = None,
+        cot_cache_root: str = "./score_cache",
+        cot_use_cache: bool = True,
+        cot_reasoner_max_new_tokens: int = 512,
+        cot_scorer_max_new_tokens: int = 16,
+        cot_temperature: float = 0.1,
+        cot_llava_conv_template: str = "qwen_1_5",
+        cot_llava_attn_implementation: str = best_fit_attn_implementation,
+        cot_debug_print: bool = False,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -120,6 +134,31 @@ class Llava_OneVision(lmms):
         self.mm_spatial_pool_stride = mm_spatial_pool_stride
         self.mm_spatial_pool_mode = mm_spatial_pool_mode
         self.video_decode_backend = video_decode_backend
+        self.use_cot = use_cot
+        self.cot_scorer_type = cot_scorer_type
+        self.cot_reasoner_name = cot_reasoner_name
+        self.cot_scorer_name = cot_scorer_name
+        base_cot_candidates = max_frames_num if cot_candidates is None else cot_candidates
+        self.cot_candidates = max(max_frames_num, base_cot_candidates)
+        self.cot_cache_root = cot_cache_root
+        self.cot_use_cache = cot_use_cache
+        self.cot_reasoner_max_new_tokens = cot_reasoner_max_new_tokens
+        self.cot_scorer_max_new_tokens = cot_scorer_max_new_tokens
+        self.cot_temperature = cot_temperature
+        self.cot_llava_conv_template = cot_llava_conv_template
+        self.cot_llava_attn_implementation = cot_llava_attn_implementation
+        self.cot_debug_print = cot_debug_print
+        self._cot_scorers: Dict[str, FrameCoTScorer] = {}
+
+        if self.use_cot:
+            if self.cot_scorer_type not in (0, 1, 2):
+                raise ValueError(f"Invalid cot_scorer_type: {self.cot_scorer_type}")
+            if not self.cot_scorer_name:
+                raise ValueError("cot_scorer_name is required when use_cot=True")
+            if self.cot_scorer_type in (1, 2) and not self.cot_reasoner_name:
+                raise ValueError("cot_reasoner_name is required when use_cot=True and scorer_type needs rationale")
+            if self.cot_candidates <= 0:
+                raise ValueError("cot_candidates must be positive")
 
         overwrite_config = {}
         overwrite_config["mm_spatial_pool_stride"] = self.mm_spatial_pool_stride
@@ -292,10 +331,13 @@ class Llava_OneVision(lmms):
                 elif type(visual[0]) == str:
                     image_tensor = []
                     try:
-                        if self.video_decode_backend == "decord":
-                            frames = self.load_video(visual, self.max_frames_num)
-                        elif self.video_decode_backend == "pyav":
-                            frames = read_video_pyav(visual[0], num_frm=self.max_frames_num)
+                        video_path = visual if isinstance(visual, str) else visual[0]
+                        frames = self._load_video_for_task(
+                            task_name=task,
+                            video_path=video_path,
+                            query=contexts,
+                            query_id=str(doc_id),
+                        )
                         frames = self._image_processor.preprocess(frames, return_tensors="pt")["pixel_values"].half().cuda()
                         image_tensor.append(frames)
                     except Exception as e:
@@ -372,6 +414,9 @@ class Llava_OneVision(lmms):
         return new_list
 
     def load_video(self, video_path, max_frames_num):
+        return self._load_video_uniform(video_path, max_frames_num)
+
+    def _load_video_uniform(self, video_path, max_frames_num):
         if type(video_path) == str:
             vr = VideoReader(video_path, ctx=cpu(0))
         else:
@@ -381,6 +426,112 @@ class Llava_OneVision(lmms):
         frame_idx = uniform_sampled_frames.tolist()
         spare_frames = vr.get_batch(frame_idx).asnumpy()
         return spare_frames  # (frames, height, width, channels)
+
+    def _normalize_query(self, query) -> str:
+        if query is None:
+            return ""
+        if utils.is_json(query):
+            try:
+                data = json.loads(query)
+                return "\n".join(str(item.get("value", "")) for item in data if isinstance(item, dict))
+            except Exception:
+                return str(query)
+        if isinstance(query, (list, tuple)):
+            return "\n".join(str(item) for item in query)
+        return str(query)
+
+    def _select_cot_indices_greedy(self, scores: List[float], k: int) -> List[int]:
+        if not scores or k <= 0:
+            return []
+        n = len(scores)
+        k = min(k, n)
+        delta = int(n / (4 * k)) if k > 0 else 0
+        if delta < 1:
+            delta = 1
+        masked = list(scores)
+        selected = []
+        for _ in range(k):
+            best_idx = int(np.argmax(masked))
+            if masked[best_idx] < 0:
+                break
+            selected.append(best_idx)
+            start = max(0, best_idx - delta)
+            end = min(n, best_idx + delta + 1)
+            for j in range(start, end):
+                masked[j] = -1.0
+        return sorted(selected)
+
+    def _get_cot_scorer(self, task_name: str) -> FrameCoTScorer:
+        if task_name in self._cot_scorers:
+            return self._cot_scorers[task_name]
+        scorer = FrameCoTScorer(
+            scorer_type=self.cot_scorer_type,
+            reasoner_name=self.cot_reasoner_name,
+            scorer_name=self.cot_scorer_name,
+            candidates=self.cot_candidates,
+            task_name=task_name,
+            cache_root=self.cot_cache_root,
+            use_cache=self.cot_use_cache,
+            video_loader=self._cot_video_loader,
+            device=str(self.device),
+            reasoner_max_new_tokens=self.cot_reasoner_max_new_tokens,
+            scorer_max_new_tokens=self.cot_scorer_max_new_tokens,
+            temperature=self.cot_temperature,
+            llava_conv_template=self.cot_llava_conv_template,
+            llava_attn_implementation=self.cot_llava_attn_implementation,
+            debug_print=self.cot_debug_print,
+        )
+        self._cot_scorers[task_name] = scorer
+        return scorer
+
+    def _load_video_with_cot(self, *, task_name: str, video_path, query: str, query_id: str):
+        candidate_count = max(self.cot_candidates, self.max_frames_num)
+        scorer = self._get_cot_scorer(task_name)
+        score_result = scorer.score_video(
+            video_path=video_path if isinstance(video_path, str) else video_path[0],
+            query=query,
+            query_id=query_id,
+        )
+        frames_map = score_result.get("frames", {}) if isinstance(score_result, dict) else {}
+        if self.video_decode_backend == "pyav":
+            frames = read_video_pyav(video_path, num_frm=candidate_count)
+        else:
+            frames = self._load_video_uniform(video_path, candidate_count)
+        scores = []
+        for idx in range(len(frames)):
+            item = frames_map.get(str(idx), {})
+            try:
+                score = float(item.get("score", 0.0))
+            except (TypeError, ValueError):
+                score = 0.0
+            scores.append(score)
+
+        select_indices = self._select_cot_indices_greedy(scores, self.max_frames_num)
+        if select_indices:
+            frames = frames[select_indices]
+
+        if len(frames) > self.max_frames_num:
+            uniform_indices = np.linspace(0, len(frames) - 1, self.max_frames_num, dtype=int)
+            frames = frames[uniform_indices]
+        return frames
+
+    def _cot_video_loader(self, video_path: str, num_frames: int):
+        if self.video_decode_backend == "pyav":
+            return read_video_pyav(video_path, num_frm=num_frames)
+        return self._load_video_uniform(video_path, num_frames)
+
+    def _load_video_for_task(self, *, task_name: str, video_path, query: str, query_id: str):
+        if self.use_cot:
+            normalized_query = self._normalize_query(query)
+            return self._load_video_with_cot(
+                task_name=task_name,
+                video_path=video_path,
+                query=normalized_query,
+                query_id=query_id,
+            )
+        if self.video_decode_backend == "pyav":
+            return read_video_pyav(video_path if isinstance(video_path, str) else video_path[0], num_frm=self.max_frames_num)
+        return self._load_video_uniform(video_path, self.max_frames_num)
 
     def generate_until(self, requests: List[Instance]) -> List[str]:
         res = []
@@ -469,10 +620,13 @@ class Llava_OneVision(lmms):
                     elif type(visual[0]) == str:  # For video task
                         image_tensor = []
                         try:
-                            if self.video_decode_backend == "decord":
-                                frames = self.load_video(visual, self.max_frames_num)
-                            elif self.video_decode_backend == "pyav":
-                                frames = read_video_pyav(visual[0], num_frm=self.max_frames_num)
+                            video_path = visual if isinstance(visual, str) else visual[0]
+                            frames = self._load_video_for_task(
+                                task_name=task,
+                                video_path=video_path,
+                                query=context,
+                                query_id=str(batched_doc_id[0]),
+                            )
                             frames = self._image_processor.preprocess(frames, return_tensors="pt")["pixel_values"].half().cuda()
                             image_tensor.append(frames)
                         except Exception as e:
@@ -681,10 +835,13 @@ class Llava_OneVision(lmms):
                         elif type(visual[0]) == str:  # For video task
                             image_tensor = []
                             try:
-                                if self.video_decode_backend == "decord":
-                                    frames = self.load_video(visual, self.max_frames_num)
-                                elif self.video_decode_backend == "pyav":
-                                    frames = read_video_pyav(visual[0], num_frm=self.max_frames_num)
+                                video_path = visual if isinstance(visual, str) else visual[0]
+                                frames = self._load_video_for_task(
+                                    task_name=task,
+                                    video_path=video_path,
+                                    query=context,
+                                    query_id=str(batched_doc_id[0]),
+                                )
                                 frames = self._image_processor.preprocess(frames, return_tensors="pt")["pixel_values"].half().cuda()
                                 image_tensor.append(frames)
                             except Exception as e:
